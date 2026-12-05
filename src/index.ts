@@ -6,8 +6,12 @@ import { z } from "zod";
 import { initDb, db, uuid, persistDb } from "./db.js";
 import { toolPing, toolCapture, toolWhatDoIThink, toolWhatConnects, toolWhatTensionsExist, toolWhereAmIUncertain, toolSuggestExploration, toolHowWouldUserDecide, toolWhatHasChanged, toolCorrect, toolRecordOutcome, toolGetNode, toolGetNeighbors, toolSearchNodes, toolMergeNodes, toolArchiveNode } from "./tools.js";
 import { toolBootstrap, advanceBootstrap } from "./bootstrap.js";
+import { EMBEDDING_PROVIDER, OLLAMA_URL } from "./types.js";
+import { assertAllowedUrl } from "./tls.js";
 
 async function main() {
+  // Fail fast on a remote plaintext Ollama endpoint instead of on the first embed call.
+  if (EMBEDDING_PROVIDER === "ollama") assertAllowedUrl(OLLAMA_URL, "OLLAMA_URL");
   await initDb();
 
   const server = new McpServer({ name: "thinking-mcp", version: "0.2.0" });
