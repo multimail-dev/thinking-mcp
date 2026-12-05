@@ -90,10 +90,16 @@ System 1 produces the pattern. System 2 gets the ranked evidence.
 | `VOYAGE_API_KEY` | Yes | | Voyage AI for embeddings |
 | `THINKING_MCP_DB_PATH` | No | `~/.thinking-mcp/mind.db` | SQLite database location |
 | `THINKING_MCP_EMBEDDING_PROVIDER` | No | `voyage` | `voyage`, `openai`, or `ollama` |
+| `OPENAI_API_KEY` | If provider is `openai` | | OpenAI embeddings |
+| `OLLAMA_URL` | No | `http://localhost:11434` | Ollama endpoint. Must be `https://` unless the host is `localhost`, `127.0.0.1` or `[::1]` |
+
+Requires Node.js 24.7 or newer.
 
 ## What leaves your machine
 
 Embedding text goes to Voyage AI (or your configured provider). Extraction text goes to Anthropic when capture is called without a nodeType. Everything else stays local in SQLite. No telemetry. No analytics.
+
+Every outbound HTTPS call uses TLS 1.3 with the hybrid post-quantum key exchange `X25519MLKEM768` and no classical fallback. Voyage, OpenAI and Anthropic all negotiate it today. Redirects are never followed, so API keys stay with the origin they were issued for.
 
 ## Limitations
 

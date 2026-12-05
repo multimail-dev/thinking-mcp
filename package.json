@@ -12,6 +12,7 @@
   "scripts": {
     "build": "tsc && chmod 755 dist/index.js",
     "dev": "tsx src/index.ts",
+    "test": "bun run build && node --test test/",
     "prepare": "bun run build"
   },
   "dependencies": {
@@ -22,7 +23,7 @@
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "tsx": "^4.0.0",
     "typescript": "^5.8.0"
   },
@@ -43,6 +44,6 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24.7.0"
   }
 }

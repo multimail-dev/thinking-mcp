@@ -2,6 +2,7 @@ import { EMBEDDING_PROVIDER, VOYAGE_API_KEY, OPENAI_API_KEY, OLLAMA_URL } from "
 import { db } from "./db.js";
 import { DECAY_RATES } from "./types.js";
 import { cosine } from "./cosine.js";
+import { secureFetch } from "./tls.js";
 
 export let embeddingModel = "";
 export let embeddingDims = 0;
@@ -9,7 +10,7 @@ export let embeddingDims = 0;
 export async function embed(texts: string[]): Promise<number[][]> {
   if (EMBEDDING_PROVIDER === "voyage") {
     if (!VOYAGE_API_KEY) throw new Error("VOYAGE_API_KEY required for voyage embeddings");
-    const resp = await fetch("https://api.voyageai.com/v1/embeddings", {
+    const resp = await secureFetch("https://api.voyageai.com/v1/embeddings", {
       method: "POST",
       headers: { "Authorization": `Bearer ${VOYAGE_API_KEY}`, "Content-Type": "application/json" },
       body: JSON.stringify({ model: "voyage-3-lite", input: texts, input_type: "document" }),
@@ -23,7 +24,7 @@ export async function embed(texts: string[]): Promise<number[][]> {
 
   if (EMBEDDING_PROVIDER === "openai") {
     if (!OPENAI_API_KEY) throw new Error("OPENAI_API_KEY required for openai embeddings");
-    const resp = await fetch("https://api.openai.com/v1/embeddings", {
+    const resp = await secureFetch("https://api.openai.com/v1/embeddings", {
       method: "POST",
       headers: { "Authorization": `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
       body: JSON.stringify({ model: "text-embedding-3-small", input: texts }),
@@ -38,7 +39,7 @@ export async function embed(texts: string[]): Promise<number[][]> {
   if (EMBEDDING_PROVIDER === "ollama") {
     const vectors: number[][] = [];
     for (const text of texts) {
-      const resp = await fetch(`${OLLAMA_URL}/api/embeddings`, {
+      const resp = await secureFetch(`${OLLAMA_URL}/api/embeddings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: "nomic-embed-text", prompt: text }),

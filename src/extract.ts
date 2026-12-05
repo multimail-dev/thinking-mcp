@@ -1,5 +1,6 @@
 import { ANTHROPIC_API_KEY, VALID_NODE_TYPES, VALID_CONFIDENCE, VALID_EPISTEMIC_TAGS, VALID_EDGE_TYPES } from "./types.js";
 import type { ExtractedPattern } from "./types.js";
+import { secureFetch } from "./tls.js";
 
 const EXTRACTION_PROMPT = `You are extracting cognitive patterns from text. Extract ONLY patterns that reveal how the user thinks, decides, or evaluates.
 
@@ -32,7 +33,7 @@ Text to analyze:
 export async function extractPatterns(text: string): Promise<ExtractedPattern[]> {
   if (!ANTHROPIC_API_KEY) return [];
   try {
-    const resp = await fetch("https://api.anthropic.com/v1/messages", {
+    const resp = await secureFetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
         "x-api-key": ANTHROPIC_API_KEY,
