@@ -11,7 +11,9 @@ permissions:
 jobs:
   close:
     name: Close pull request
-    runs-on: ubuntu-latest
+    # Maintainers (OWNER / MEMBER / COLLABORATOR) are exempt so org PRs are not auto-closed.
+    if: ${{ !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) }}
+    runs-on: ubuntu-24.04
     steps:
       - name: Redirect contributor to issues
         env:
