@@ -56,19 +56,28 @@ async function startHttps(serverTls, handler) {
 describe("TLS 1.3 + X25519MLKEM768 key exchange", () => {
   test("negotiates X25519MLKEM768 with a PQ-capable TLS 1.3 server", async () => {
     const url = new URL(await startHttps({ ecdhCurve: "X25519MLKEM768:X25519" }));
-    const group = await new Promise((resolve, reject) => {
+    const { protocol, group } = await new Promise((resolve, reject) => {
       const s = tls.connect(
         { host: url.hostname, port: Number(url.port), ca: cert, ...PQ_TLS_OPTIONS },
         () => {
-          assert.equal(s.getProtocol(), "TLSv1.3");
-          resolve(s.getEphemeralKeyInfo().name);
+          resolve({ protocol: s.getProtocol(), group: s.getEphemeralKeyInfo().name });
           s.end();
         },
       );
       s.on("error", reject);
     });
-    assert.equal(group, "X25519MLKEM768");
+    assert.equal(protocol, "TLSv1.3");
+    // Node 24.7.0 (OpenSSL 3.5.2) returns {} from getEphemeralKeyInfo() for the
+    // hybrid group; newer releases name it. The next test proves the group on both.
+    if (group !== undefined) assert.equal(group, "X25519MLKEM768");
 
+    const res = await secureFetch(url, {}, { ca: cert });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+  });
+
+  test("completes a request against a server that offers only X25519MLKEM768", async () => {
+    const url = await startHttps({ minVersion: "TLSv1.3", ecdhCurve: "X25519MLKEM768" });
     const res = await secureFetch(url, {}, { ca: cert });
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true });

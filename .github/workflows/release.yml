@@ -1,0 +1,44 @@
+name: Release
+
+# Publishes @multimail/thinking-mcp to npm from CI via npm Trusted Publishing
+# (GitHub OIDC; no long-lived npm token in repo secrets) with a SLSA provenance
+# attestation linking the tarball to this workflow run and commit.
+#
+# Signing caveat: provenance is signed via Sigstore keyless (Fulcio short-lived
+# certificate + Rekor transparency log). Today that is classical ECDSA P-256,
+# not post-quantum. This closes the "manually published, no CI provenance" gap;
+# it is transitional until Sigstore/npm support ML-DSA signing.
+#
+# One-time setup on npmjs.com: package settings -> Trusted Publisher -> GitHub
+# Actions, repository multimail-dev/thinking-mcp, workflow release.yml.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Build, test, publish with provenance
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Pinned to the engines floor; ships npm 11.5.1, the minimum for Trusted Publishing.
+          node-version: "24.7.0"
+          registry-url: https://registry.npmjs.org
+      - name: Tag matches package.json version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test "$TAG" = "v$(node -p 'require("./package.json").version')"
+      - run: bun install --frozen-lockfile
+      - run: bun run test
+      - run: npm publish --provenance --access public
