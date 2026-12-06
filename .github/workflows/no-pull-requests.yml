@@ -11,8 +11,10 @@ permissions:
 jobs:
   close:
     name: Close pull request
-    # Maintainers (OWNER / MEMBER / COLLABORATOR) are exempt so org PRs are not auto-closed.
-    if: ${{ !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) }}
+    # Only close external fork PRs. Same-repo branches (org-only pushes) and maintainers
+    # (OWNER / MEMBER / COLLABORATOR) are exempt; the org has no public members, so
+    # author_association alone can misreport org PRs as external.
+    if: ${{ github.event.pull_request.head.repo.fork == true && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Redirect contributor to issues
