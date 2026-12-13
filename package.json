@@ -7,19 +7,20 @@
     "thinking-mcp": "./dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "framing.yaml"
   ],
   "scripts": {
     "build": "tsc && chmod 755 dist/index.js",
     "dev": "tsx src/index.ts",
-    "test": "bun run build && node --test test/tls.test.mjs",
-    "prepare": "bun run build"
+    "test": "bun run build && node --test test/*.test.mjs",
+    "prepare": "tsc && chmod 755 dist/index.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "js-yaml": "^4.1.0",
     "sql.js": "^1.14.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",

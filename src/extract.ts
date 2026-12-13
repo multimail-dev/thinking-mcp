@@ -46,7 +46,16 @@ export async function extractPatterns(text: string): Promise<ExtractedPattern[]>
         messages: [{ role: "user", content: EXTRACTION_PROMPT + text }],
       }),
     });
-    if (!resp.ok) return [];
+    if (!resp.ok) {
+      let snippet = "";
+      try {
+        snippet = (await resp.text()).slice(0, 300);
+      } catch {
+        // ignore body read failures
+      }
+      console.error(`Anthropic extraction API error (${resp.status})${snippet ? `: ${snippet}` : ""}`);
+      return [];
+    }
     const json = await resp.json() as { content: { type: string; text: string }[] };
     const content = json.content?.[0]?.text || "";
     const match = content.match(/\[[\s\S]*\]/);
@@ -67,7 +76,8 @@ export async function extractPatterns(text: string): Promise<ExtractedPattern[]>
             )
           : undefined,
       }));
-  } catch {
+  } catch (err) {
+    console.error("Anthropic extraction error:", err instanceof Error ? err.message : String(err));
     return [];
   }
 }

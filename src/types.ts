@@ -1,15 +1,26 @@
 import * as path from "path";
 import * as os from "os";
 
-export type NodeType = "idea" | "question" | "project" | "heuristic" | "value" | "mental_model" | "assumption" | "tension" | "preference";
-export type EpistemicTag = "assertion" | "hypothesis" | "speculation" | "quoting" | "rejected";
-export type Confidence = "strong" | "tentative" | "uncertain";
-export type EdgeType = "supports" | "contradicts" | "evolved_into" | "inspired_by" | "depends_on" | "overrides" | "learned_from" | "scoped_by" | "rejected" | "belongs_to" | "derived_from";
+export const NODE_TYPES = [
+  "idea", "question", "project", "heuristic", "value", "mental_model", "assumption", "tension", "preference",
+] as const;
+export const EPISTEMIC_TAGS = ["assertion", "hypothesis", "speculation", "quoting", "rejected"] as const;
+export const CONFIDENCE_LEVELS = ["strong", "tentative", "uncertain"] as const;
+export const EDGE_TYPES = [
+  "supports", "contradicts", "evolved_into", "inspired_by",
+  "depends_on", "overrides", "learned_from", "scoped_by",
+  "rejected", "belongs_to", "derived_from",
+] as const;
 
-export const VALID_NODE_TYPES = new Set<string>(["idea", "question", "project", "heuristic", "value", "mental_model", "assumption", "tension", "preference"]);
-export const VALID_EPISTEMIC_TAGS = new Set<string>(["assertion", "hypothesis", "speculation", "quoting", "rejected"]);
-export const VALID_CONFIDENCE = new Set<string>(["strong", "tentative", "uncertain"]);
-export const VALID_EDGE_TYPES = new Set<string>(["supports", "contradicts", "evolved_into", "inspired_by", "depends_on", "overrides", "learned_from", "scoped_by", "rejected", "belongs_to", "derived_from"]);
+export type NodeType = (typeof NODE_TYPES)[number];
+export type EpistemicTag = (typeof EPISTEMIC_TAGS)[number];
+export type Confidence = (typeof CONFIDENCE_LEVELS)[number];
+export type EdgeType = (typeof EDGE_TYPES)[number];
+
+export const VALID_NODE_TYPES = new Set<string>(NODE_TYPES);
+export const VALID_EPISTEMIC_TAGS = new Set<string>(EPISTEMIC_TAGS);
+export const VALID_CONFIDENCE = new Set<string>(CONFIDENCE_LEVELS);
+export const VALID_EDGE_TYPES = new Set<string>(EDGE_TYPES);
 
 export const DECAY_RATES: Record<string, number> = {
   value: 0.98, assumption: 0.98,

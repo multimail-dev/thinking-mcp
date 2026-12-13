@@ -8,9 +8,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import tls from "node:tls";
-import { PQ_TLS_OPTIONS, assertAllowedUrl, isAllowedUrl, secureFetch } from "../dist/tls.js";
+import {
+  PQ_TLS_OPTIONS,
+  assertAllowedUrl,
+  assertMinNodeVersion,
+  isAllowedUrl,
+  isSupportedNodeVersion,
+  secureFetch,
+} from "../dist/tls.js";
 
-// Self-signed loopback cert, generated per run so no key material is committed.
+// Self-signed loopback cert using NIST P-384, generated per run so no key material is committed.
 let key;
 let cert;
 before(() => {
@@ -18,7 +25,7 @@ before(() => {
   execFileSync(
     "openssl",
     [
-      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384",
       "-nodes", "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"),
       "-days", "1", "-subj", "/CN=127.0.0.1",
       "-addext", "subjectAltName=IP:127.0.0.1",
@@ -53,20 +60,28 @@ async function startHttps(serverTls, handler) {
   return `https://127.0.0.1:${await listen(server)}/v1/embeddings`;
 }
 
-describe("TLS 1.3 + X25519MLKEM768 key exchange", () => {
-  test("negotiates X25519MLKEM768 with a PQ-capable TLS 1.3 server", async () => {
+describe("TLS 1.3 + X25519MLKEM768 + 256-bit cipher policy", () => {
+  test("negotiates X25519MLKEM768 and a 256-bit cipher with a PQ-capable TLS 1.3 server", async () => {
     const url = new URL(await startHttps({ ecdhCurve: "X25519MLKEM768:X25519" }));
-    const { protocol, group } = await new Promise((resolve, reject) => {
+    const { protocol, group, cipher } = await new Promise((resolve, reject) => {
       const s = tls.connect(
         { host: url.hostname, port: Number(url.port), ca: cert, ...PQ_TLS_OPTIONS },
         () => {
-          resolve({ protocol: s.getProtocol(), group: s.getEphemeralKeyInfo().name });
+          resolve({
+            protocol: s.getProtocol(),
+            group: s.getEphemeralKeyInfo().name,
+            cipher: s.getCipher().name,
+          });
           s.end();
         },
       );
       s.on("error", reject);
     });
     assert.equal(protocol, "TLSv1.3");
+    assert.ok(
+      cipher === "TLS_AES_256_GCM_SHA384" || cipher === "TLS_CHACHA20_POLY1305_SHA256",
+      `expected 256-bit TLS 1.3 cipher, got ${cipher}`,
+    );
     // Node 24.7.0 (OpenSSL 3.5.2) returns {} from getEphemeralKeyInfo() for the
     // hybrid group; newer releases name it. The next test proves the group on both.
     if (group !== undefined) assert.equal(group, "X25519MLKEM768");
@@ -85,6 +100,16 @@ describe("TLS 1.3 + X25519MLKEM768 key exchange", () => {
 
   test("rejects a TLS 1.2-only server", async () => {
     const url = await startHttps({ maxVersion: "TLSv1.2" });
+    await assert.rejects(secureFetch(url, {}, { ca: cert }));
+  });
+
+  test("rejects a TLS_AES_128_GCM_SHA256-only TLS 1.3 server", async () => {
+    const url = await startHttps({
+      minVersion: "TLSv1.3",
+      maxVersion: "TLSv1.3",
+      ecdhCurve: "X25519MLKEM768",
+      ciphers: "TLS_AES_128_GCM_SHA256",
+    });
     await assert.rejects(secureFetch(url, {}, { ca: cert }));
   });
 
@@ -120,6 +145,52 @@ describe("TLS 1.3 + X25519MLKEM768 key exchange", () => {
     assert.equal(res.status, 307);
     assert.equal(res.ok, false);
     assert.equal(leaked, false);
+  });
+
+  test("enforces request timeout on a stalled upstream", async () => {
+    let pendingRes;
+    const port = await listen(
+      http.createServer((_req, res) => {
+        pendingRes = res;
+        // Intentionally never ends response.
+      }),
+    );
+    try {
+      await assert.rejects(
+        secureFetch(`http://127.0.0.1:${port}/slow`, { timeoutMs: 80 }),
+        /timed out/i,
+      );
+    } finally {
+      pendingRes?.destroy();
+    }
+  });
+
+  test("enforces response body size cap", async () => {
+    const port = await listen(
+      http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("x".repeat(4096));
+      }),
+    );
+    await assert.rejects(
+      secureFetch(`http://127.0.0.1:${port}/big`, { maxBytes: 1024 }),
+      /exceeded limit/i,
+    );
+  });
+
+  test("enforces response body size cap on chunked streaming responses", async () => {
+    const port = await listen(
+      http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/plain", "transfer-encoding": "chunked" });
+        res.write("a".repeat(600));
+        res.write("b".repeat(600));
+        res.end();
+      }),
+    );
+    await assert.rejects(
+      secureFetch(`http://127.0.0.1:${port}/stream`, { maxBytes: 1000 }),
+      /exceeded limit/i,
+    );
   });
 });
 
@@ -172,7 +243,19 @@ describe("URL policy (OLLAMA_URL)", () => {
   });
 });
 
-describe("server startup", () => {
+describe("Node version policy & server startup", () => {
+  test("validates Node >=24.7.0 minimum version check", () => {
+    assert.equal(isSupportedNodeVersion("24.7.0"), true);
+    assert.equal(isSupportedNodeVersion("24.7.1"), true);
+    assert.equal(isSupportedNodeVersion("24.19.0"), true);
+    assert.equal(isSupportedNodeVersion("25.0.0"), true);
+    assert.equal(isSupportedNodeVersion("26.13.1"), true);
+    assert.equal(isSupportedNodeVersion("24.6.9"), false);
+    assert.equal(isSupportedNodeVersion("22.14.0"), false);
+    assert.equal(isSupportedNodeVersion("20.18.0"), false);
+    assert.throws(() => assertMinNodeVersion("24.6.0"), /Node\.js >=24\.7\.0/);
+  });
+
   test("refuses a non-loopback http OLLAMA_URL when provider is ollama", () => {
     let out = "exited 0";
     try {

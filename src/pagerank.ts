@@ -1,15 +1,11 @@
-// vendor-origin: Software Incubator catalog/ts/graph/pagerank/pagerank.ts
-// vendor-version: 2026-04-17
-// vendor-sha: 867698ab
-
 /**
- * pagerank.ts — Power-iteration PageRank.
+ * Power-iteration PageRank.
  *
  * Flat-array port of Gephi's PageRank.java. Two Float64Arrays for rank
- * ping-pong, pre-built CSR adjacency, dangling-node handling.
+ * ping-pong, pre-built CSR adjacency, and dangling-node handling.
  *
  * API:
- *   pagerank(nodeCount, edges, opts?) → Float64Array  (rank per node, sums to ~1)
+ *   pagerank(nodeCount, edges, opts?) -> Float64Array (rank per node, sums to ~1)
  */
 
 export interface PREdge {
