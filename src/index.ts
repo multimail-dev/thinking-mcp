@@ -3,13 +3,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { initDb, db, uuid, persistDb } from "./db.js";
+import { initDb, db, uuid, persistDb, queryAll } from "./db.js";
 import { toolPing, toolCapture, toolWhatDoIThink, toolWhatConnects, toolWhatTensionsExist, toolWhereAmIUncertain, toolSuggestExploration, toolHowWouldUserDecide, toolWhatHasChanged, toolCorrect, toolRecordOutcome, toolGetNode, toolGetNeighbors, toolSearchNodes, toolMergeNodes, toolArchiveNode } from "./tools.js";
 import { toolBootstrap, advanceBootstrap } from "./bootstrap.js";
-import { EMBEDDING_PROVIDER, OLLAMA_URL } from "./types.js";
-import { assertAllowedUrl } from "./tls.js";
+import { EMBEDDING_PROVIDER, OLLAMA_URL, NODE_TYPES, EPISTEMIC_TAGS, CONFIDENCE_LEVELS } from "./types.js";
+import { assertAllowedUrl, assertMinNodeVersion } from "./tls.js";
 
 async function main() {
+  assertMinNodeVersion();
   // Fail fast on a remote plaintext Ollama endpoint instead of on the first embed call.
   if (EMBEDDING_PROVIDER === "ollama") assertAllowedUrl(OLLAMA_URL, "OLLAMA_URL");
   await initDb();
@@ -18,15 +19,15 @@ async function main() {
 
   // --- get_framing (call FIRST on every substantive query) ---
   server.tool("get_framing",
-    "Get framing directives — lens-shaping questions that must be answered before any substantive response. CALL THIS FIRST on any substantive query, unconditionally. Framing is architecturally separated from knowledge retrieval: not activation-ranked, not similarity-matched — loaded verbatim, always. Answer each question visibly in your response, or state explicitly which you are skipping and why. READ-ONLY but traces every invocation. Hard-capped at 5.",
+    "Get framing directives: lens-shaping questions that must be answered before any substantive response. CALL THIS FIRST on any substantive query, unconditionally. Framing is architecturally separated from knowledge retrieval: not activation-ranked, not similarity-matched, loaded verbatim always. Answer each question visibly in your response, or state explicitly which you are skipping and why. Records a trace on each invocation. Hard-capped at 5.",
     {},
     () => {
-      const rows = db.exec("SELECT id, question, rationale, priority, version FROM framing ORDER BY priority ASC, id ASC");
-      const directives = rows.length > 0 ? rows[0].values.map((v: any[]) => ({
+      const rows = queryAll("SELECT id, question, rationale, priority, version FROM framing ORDER BY priority ASC, id ASC");
+      const directives = rows.map((v) => ({
         id: v[0], question: v[1], rationale: v[2], priority: v[3], version: v[4],
-      })) : [];
+      }));
       const traceId = uuid();
-      db.run(`INSERT INTO traces (id, tool_name, node_ids_touched) VALUES (?, 'get_framing', ?)`, [traceId, JSON.stringify(directives.map((d: any) => d.id))]);
+      db.run("INSERT INTO traces (id, tool_name, node_ids_touched) VALUES (?, 'get_framing', ?)", [traceId, JSON.stringify(directives.map((d) => d.id))]);
       persistDb();
       const result = directives.length === 0
         ? { directives: [], warning: "No framing directives configured. Use seed_framing or add a framing.yaml file.", trace_id: traceId }
@@ -36,7 +37,7 @@ async function main() {
 
   // --- seed_framing ---
   server.tool("seed_framing",
-    "Seed or replace all framing directives. Hard-capped at 5. DESTRUCTIVE: replaces all existing directives. Each directive needs id, question, priority. Write your own — these are the questions that shape how you think before acting.",
+    "Seed or replace all framing directives. Hard-capped at 5. DESTRUCTIVE: replaces all existing directives. Each directive needs id, question, priority. Write your own: these are the questions that shape how you think before acting.",
     { directives: z.array(z.object({ id: z.string(), question: z.string(), rationale: z.string().optional(), priority: z.number().default(0) })).max(5).describe("Array of framing directives (max 5)") },
     ({ directives }) => {
       db.run("DELETE FROM framing");
@@ -55,9 +56,9 @@ async function main() {
     "Capture a thought into the cognitive graph. If nodeType is provided, stores as that type directly and creates edges to related existing nodes via vector similarity. If omitted, runs inline extraction to classify the text into properly typed nodes and creates edges via both LLM-suggested relationships and vector similarity. WRITES to SQLite.",
     {
       text: z.string().describe("The thought, observation, or raw text to capture"),
-      nodeType: z.string().optional().describe("Optional. Skips extraction if provided. Valid: idea, question, heuristic, value, mental_model, assumption, tension, preference, project"),
-      epistemicTag: z.string().default("assertion").describe("assertion, hypothesis, speculation, quoting, rejected"),
-      confidence: z.string().default("tentative").describe("strong, tentative, uncertain"),
+      nodeType: z.enum(NODE_TYPES).optional().describe("Optional. Skips extraction if provided. Valid: idea, question, heuristic, value, mental_model, assumption, tension, preference, project"),
+      epistemicTag: z.enum(EPISTEMIC_TAGS).default("assertion").describe("assertion, hypothesis, speculation, quoting, rejected"),
+      confidence: z.enum(CONFIDENCE_LEVELS).default("tentative").describe("strong, tentative, uncertain"),
     },
     async ({ text, nodeType, epistemicTag, confidence }) =>
       ({ content: [{ type: "text" as const, text: await toolCapture(text, nodeType, epistemicTag, confidence) }] }));
@@ -99,12 +100,20 @@ async function main() {
 
   server.tool("correct",
     "Correct a node in the graph. Updates summary, supersedes old chunks, boosts activation +2.0. Strongest learning signal. WRITES to SQLite.",
-    { node_id: z.string().describe("The node ID to correct"), new_summary: z.string().describe("The corrected summary"), new_confidence: z.string().optional().describe("Updated confidence: strong, tentative, uncertain") },
+    {
+      node_id: z.string().describe("The node ID to correct"),
+      new_summary: z.string().describe("The corrected summary"),
+      new_confidence: z.enum(CONFIDENCE_LEVELS).optional().describe("Updated confidence: strong, tentative, uncertain"),
+    },
     async ({ node_id, new_summary, new_confidence }) => ({ content: [{ type: "text" as const, text: await toolCorrect(node_id, new_summary, new_confidence) }] }));
 
   server.tool("record_outcome",
     "Record what happened after a decision influenced by a node. Writes to outcomes table and updates the node's track record. WRITES to SQLite.",
-    { node_id: z.string().describe("The node that influenced the decision"), outcome: z.string().describe("What happened"), score: z.number().describe("Outcome quality from -1.0 (terrible) to 1.0 (excellent)") },
+    {
+      node_id: z.string().describe("The node that influenced the decision"),
+      outcome: z.string().describe("What happened"),
+      score: z.number().min(-1).max(1).describe("Outcome quality from -1.0 (terrible) to 1.0 (excellent)"),
+    },
     ({ node_id, outcome, score }) => ({ content: [{ type: "text" as const, text: toolRecordOutcome(node_id, outcome, score) }] }));
 
   server.tool("get_node",
@@ -113,13 +122,16 @@ async function main() {
     ({ node_id }) => ({ content: [{ type: "text" as const, text: toolGetNode(node_id) }] }));
 
   server.tool("get_neighbors",
-    "Get all nodes connected to a node via edges (1-hop). READ-ONLY. Returns the node, its neighbors, and connecting edges.",
+    "Get all active nodes connected to a node via edges (1-hop). READ-ONLY. Returns the node, its neighbors, and connecting edges.",
     { node_id: z.string().describe("The node ID") },
     ({ node_id }) => ({ content: [{ type: "text" as const, text: toolGetNeighbors(node_id) }] }));
 
   server.tool("search_nodes",
-    "Keyword search across node summaries with optional type filter. Up to 20 results ranked by activation. READ-ONLY. For semantic search, use what_do_i_think instead.",
-    { query: z.string().describe("Keyword to search for"), nodeType: z.string().optional().describe("Optional type filter") },
+    "Keyword search across active node summaries with optional type filter. Up to 20 results ranked by activation. READ-ONLY. For semantic search, use what_do_i_think instead.",
+    {
+      query: z.string().describe("Keyword to search for"),
+      nodeType: z.enum(NODE_TYPES).optional().describe("Optional type filter"),
+    },
     ({ query, nodeType }) => ({ content: [{ type: "text" as const, text: toolSearchNodes(query, nodeType) }] }));
 
   server.tool("merge_nodes",
@@ -128,7 +140,7 @@ async function main() {
     ({ keep_id, merge_id }) => ({ content: [{ type: "text" as const, text: toolMergeNodes(keep_id, merge_id) }] }));
 
   server.tool("archive_node",
-    "Set a node's activation to 0. It stays in the graph but drops out of results. WRITES. Prefer correct if the node needs updating rather than removal.",
+    "Archive a node so it stays in the graph but is excluded from retrieval, search, exploration, and neighbor queries. WRITES. Prefer correct if the node needs updating rather than removal.",
     { node_id: z.string().describe("The node ID to archive") },
     ({ node_id }) => ({ content: [{ type: "text" as const, text: toolArchiveNode(node_id) }] }));
 

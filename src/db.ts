@@ -2,8 +2,11 @@
 import initSqlJs from "sql.js";
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath } from "node:url";
 import * as yaml from "js-yaml";
 import { DB_PATH } from "./types.js";
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export type Database = any;
 
@@ -31,6 +34,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   confidence TEXT NOT NULL DEFAULT 'tentative'
     CHECK (confidence IN ('strong', 'tentative', 'uncertain')),
   activation REAL NOT NULL DEFAULT 1.0,
+  archived INTEGER NOT NULL DEFAULT 0,
   first_seen TEXT NOT NULL DEFAULT (datetime('now')),
   last_accessed TEXT NOT NULL DEFAULT (datetime('now')),
   outcome_score REAL,
@@ -106,22 +110,41 @@ CREATE INDEX IF NOT EXISTS idx_framing_priority ON framing(priority);
 
 function ensureDir(filePath: string) {
   const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
 }
 
 export let db: Database;
+let activeDbPath = DB_PATH;
 
-export async function initDb(): Promise<Database> {
+export function getDbPath(): string {
+  return activeDbPath;
+}
+
+function migrateSchema() {
+  const cols = queryAll("PRAGMA table_info(nodes)");
+  const hasArchived = cols.some((row) => row[1] === "archived");
+  if (!hasArchived) {
+    db.run("ALTER TABLE nodes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+    db.run("UPDATE nodes SET archived = 1 WHERE activation <= 0");
+  }
+  db.run("CREATE INDEX IF NOT EXISTS idx_nodes_archived ON nodes(archived)");
+}
+
+export async function initDb(dbPath: string = DB_PATH): Promise<Database> {
+  activeDbPath = dbPath;
   const SQL = await initSqlJs();
-  ensureDir(DB_PATH);
-  if (fs.existsSync(DB_PATH)) {
-    const buf = fs.readFileSync(DB_PATH);
+  ensureDir(activeDbPath);
+  if (fs.existsSync(activeDbPath)) {
+    const buf = fs.readFileSync(activeDbPath);
     db = new SQL.Database(buf);
   } else {
     db = new SQL.Database();
   }
   db.run("PRAGMA foreign_keys = ON;");
   db.run(SCHEMA);
+  migrateSchema();
   seedDefaultFraming();
   persistDb();
   return db;
@@ -129,20 +152,20 @@ export async function initDb(): Promise<Database> {
 
 /**
  * Seeds framing directives from framing.yaml if the framing table is empty.
- * framing.yaml ships with starter directives — users replace them with their own.
+ * framing.yaml ships with starter directives; users can replace them with their own.
  */
 function seedDefaultFraming() {
-  const existing = db.exec("SELECT COUNT(*) FROM framing");
-  const count = existing.length > 0 ? (existing[0].values[0][0] as number) : 0;
+  const existing = queryAll("SELECT COUNT(*) FROM framing");
+  const count = (existing[0]?.[0] as number) || 0;
   if (count > 0) return;
 
   const candidates = [
-    path.resolve(__dirname, "..", "framing.yaml"),
-    path.resolve(__dirname, "..", "..", "framing.yaml"),
+    path.resolve(MODULE_DIR, "..", "framing.yaml"),
+    path.resolve(MODULE_DIR, "..", "..", "framing.yaml"),
   ];
   const yamlPath = candidates.find((p) => fs.existsSync(p));
   if (!yamlPath) {
-    console.warn("framing.yaml not found — use seed_framing to add directives.");
+    console.warn("framing.yaml not found; use seed_framing to add directives.");
     return;
   }
 
@@ -161,10 +184,11 @@ function seedDefaultFraming() {
 export function persistDb() {
   const data = db.export();
   const buffer = Buffer.from(data);
-  const tmp = DB_PATH + ".tmp";
-  ensureDir(DB_PATH);
-  fs.writeFileSync(tmp, buffer);
-  fs.renameSync(tmp, DB_PATH);
+  const tmp = activeDbPath + ".tmp";
+  ensureDir(activeDbPath);
+  fs.writeFileSync(tmp, buffer, { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, activeDbPath);
 }
 
 export function uuid(): string {
@@ -176,21 +200,39 @@ export function now(): string {
 }
 
 /**
- * Parameterized single-row read. Uses try/finally to prevent stmt memory
- * leak if bind() throws. sql.js's exec() does not accept parameters —
- * use this helper for any read that takes user-supplied or variable input.
+ * Parameterized multi-row read returning raw value tuples. Uses try/finally to
+ * prevent stmt memory leaks if bind() or step() throws.
  */
-export function queryOne(sql: string, params: any[]): Record<string, any> | null {
+export function queryAll(sql: string, params: unknown[] = []): unknown[][] {
   const stmt = db.prepare(sql);
   try {
-    stmt.bind(params);
+    if (params.length > 0) stmt.bind(params);
+    const rows: unknown[][] = [];
+    while (stmt.step()) {
+      rows.push(stmt.get());
+    }
+    return rows;
+  } finally {
+    stmt.free();
+  }
+}
+
+/**
+ * Parameterized single-row read. Uses try/finally to prevent stmt memory
+ * leak if bind() throws. sql.js's exec() does not accept parameters;
+ * use queryOne/queryAll/queryNodes for any read that takes variable input.
+ */
+export function queryOne(sql: string, params: unknown[] = []): Record<string, any> | null {
+  const stmt = db.prepare(sql);
+  try {
+    if (params.length > 0) stmt.bind(params);
     return stmt.step() ? stmt.getAsObject() : null;
   } finally {
     stmt.free();
   }
 }
 
-export function queryScalar(sql: string, params: any[]): any {
+export function queryScalar(sql: string, params: unknown[] = []): any {
   const row = queryOne(sql, params);
   return row ? Object.values(row)[0] : null;
 }
@@ -199,16 +241,23 @@ export function getNode(nodeId: string): Record<string, unknown> | null {
   return queryOne("SELECT * FROM nodes WHERE id = ?", [nodeId]);
 }
 
-export function queryNodes(sql: string): Record<string, unknown>[] {
-  const rows = db.exec(sql);
-  if (rows.length === 0) return [];
-  return rows[0].values.map((vals: any[]) => {
-    const obj: Record<string, unknown> = {};
-    rows[0].columns.forEach((c: string, i: number) => { obj[c] = vals[i]; });
-    return obj;
-  });
+export function queryNodes(sql: string, params: unknown[] = []): Record<string, unknown>[] {
+  const stmt = db.prepare(sql);
+  try {
+    if (params.length > 0) stmt.bind(params);
+    const rows: Record<string, unknown>[] = [];
+    while (stmt.step()) {
+      rows.push(stmt.getAsObject() as Record<string, unknown>);
+    }
+    return rows;
+  } finally {
+    stmt.free();
+  }
 }
 
 export function bumpActivation(nodeId: string) {
-  db.run("UPDATE nodes SET activation = MIN(activation + 0.1, 1.0), last_accessed = ? WHERE id = ?", [now(), nodeId]);
+  db.run(
+    "UPDATE nodes SET activation = MIN(activation + 0.1, 1.0), last_accessed = ? WHERE id = ? AND archived = 0",
+    [now(), nodeId]
+  );
 }

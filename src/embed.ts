@@ -1,11 +1,15 @@
 import { EMBEDDING_PROVIDER, VOYAGE_API_KEY, OPENAI_API_KEY, OLLAMA_URL } from "./types.js";
-import { db } from "./db.js";
+import { queryAll } from "./db.js";
 import { DECAY_RATES } from "./types.js";
 import { cosine } from "./cosine.js";
 import { secureFetch } from "./tls.js";
 
 export let embeddingModel = "";
 export let embeddingDims = 0;
+
+export function ollamaEmbeddingsUrl(baseUrl: string = OLLAMA_URL): string {
+  return new URL("/api/embeddings", baseUrl).toString();
+}
 
 export async function embed(texts: string[]): Promise<number[][]> {
   if (EMBEDDING_PROVIDER === "voyage") {
@@ -37,9 +41,10 @@ export async function embed(texts: string[]): Promise<number[][]> {
   }
 
   if (EMBEDDING_PROVIDER === "ollama") {
+    const endpoint = ollamaEmbeddingsUrl(OLLAMA_URL);
     const vectors: number[][] = [];
     for (const text of texts) {
-      const resp = await secureFetch(`${OLLAMA_URL}/api/embeddings`, {
+      const resp = await secureFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: "nomic-embed-text", prompt: text }),
@@ -70,14 +75,21 @@ export function validateDims(vector: number[]): boolean {
   return vector.length === embeddingDims;
 }
 
-// Re-export vendor-copied cosine for backward compatibility with existing imports
 export { cosine } from "./cosine.js";
 
 export function vectorSearch(queryVec: number[], topK = 20): { chunkId: string; score: number }[] {
-  const rows = db.exec("SELECT chunk_id, vector FROM embeddings");
-  if (rows.length === 0 || rows[0].values.length === 0) return [];
+  const rows = queryAll(
+    `SELECT e.chunk_id, e.vector
+     FROM embeddings e
+     WHERE EXISTS (
+       SELECT 1 FROM node_chunks nc
+       JOIN nodes n ON n.id = nc.node_id
+       WHERE nc.chunk_id = e.chunk_id AND n.archived = 0
+     )`
+  );
+  if (rows.length === 0) return [];
   const scored: { chunkId: string; score: number }[] = [];
-  for (const row of rows[0].values) {
+  for (const row of rows) {
     const chunkId = row[0] as string;
     const vec = JSON.parse(row[1] as string) as number[];
     if (vec.length !== queryVec.length) continue;
@@ -101,14 +113,18 @@ export function rrfFuse(rankings: Map<string, number>[], weights?: number[]): Ma
 }
 
 export function decayedActivation(activation: number, lastAccessed: string, nodeType: string): number {
-  const days = (Date.now() - new Date(lastAccessed).getTime()) / 86400000;
+  if (activation <= 0) return 0;
+  const days = Math.max(0, (Date.now() - new Date(lastAccessed).getTime()) / 86400000);
   const rate = DECAY_RATES[nodeType] || 0.95;
   return Math.max(activation * Math.pow(rate, days), 0.01);
 }
 
 export function hubDampen(nodeId: string, score: number): number {
-  const result = db.exec(`SELECT COUNT(*) FROM edges WHERE source_node_id = '${nodeId}' OR target_node_id = '${nodeId}'`);
-  const edgeCount = (result[0]?.values[0]?.[0] as number) || 0;
+  const rows = queryAll(
+    "SELECT COUNT(*) FROM edges WHERE source_node_id = ? OR target_node_id = ?",
+    [nodeId, nodeId]
+  );
+  const edgeCount = (rows[0]?.[0] as number) || 0;
   if (edgeCount > 10) return score / Math.log2(edgeCount);
   return score;
 }
