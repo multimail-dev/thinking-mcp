@@ -446,4 +446,95 @@ describe("merge_nodes, record_outcome EMA, and OLLAMA_URL normalization", () => 
     const captureOut = await toolsModule.toolCapture("alpha architecture rule", "heuristic", "assertion", "strong");
     assert.match(captureOut, /^Captured as heuristic/);
   });
+
+  test("merge_nodes preserves archived activation=0 invariant and rolls back atomically on SQL failure", async () => {
+    await freshDb("merge-tx-archived");
+    insertNodeWithEmbedding({ id: "keep-arch", type: "heuristic", summary: "archived keep", activation: 1.0 });
+    insertNodeWithEmbedding({ id: "merge-act", type: "heuristic", summary: "active merge", activation: 1.0 });
+    toolsModule.toolArchiveNode("keep-arch");
+
+    // Merging an active node into an archived keep node must keep activation at 0.0.
+    const out = toolsModule.toolMergeNodes("keep-arch", "merge-act");
+    assert.match(out, /^Merged /);
+    const kept = dbModule.getNode("keep-arch");
+    assert.equal(kept.archived, 1);
+    assert.equal(kept.activation, 0);
+
+    // Transactional rollback: force a mid-merge failure on DELETE FROM nodes.
+    insertNodeWithEmbedding({ id: "tx-keep", type: "heuristic", summary: "tx keep", activation: 0.5 });
+    insertNodeWithEmbedding({ id: "tx-merge", type: "heuristic", summary: "tx merge", activation: 0.9 });
+    dbModule.db.run(
+      "INSERT INTO edges (id, type, source_node_id, target_node_id, weight) VALUES ('e-tx', 'supports', 'tx-merge', 'tx-keep', 0.9)",
+    );
+    dbModule.db.run(
+      "CREATE TRIGGER fail_tx_merge_delete BEFORE DELETE ON nodes WHEN OLD.id = 'tx-merge' BEGIN SELECT RAISE(ABORT, 'simulated merge failure'); END;",
+    );
+
+    assert.throws(() => toolsModule.toolMergeNodes("tx-keep", "tx-merge"), /simulated merge failure/);
+
+    // Verify full rollback: both nodes, original activation, chunks, and edge remain untouched.
+    assert.ok(dbModule.getNode("tx-merge"), "tx-merge must still exist after rollback");
+    assert.equal(dbModule.getNode("tx-keep").activation, 0.5);
+    assert.equal(dbModule.queryAll("SELECT COUNT(*) FROM node_chunks WHERE node_id = ?", ["tx-merge"])[0][0], 1);
+    assert.equal(dbModule.queryAll("SELECT COUNT(*) FROM edges WHERE id = 'e-tx' AND source_node_id = 'tx-merge'")[0][0], 1);
+  });
+
+  test("correct preserves archived activation=0 invariant while boosting active nodes", async () => {
+    await freshDb("correct-archived");
+    insertNodeWithEmbedding({ id: "c-arch", type: "heuristic", summary: "archived rule", activation: 1.0 });
+    insertNodeWithEmbedding({ id: "c-act", type: "heuristic", summary: "active rule", activation: 1.0 });
+    toolsModule.toolArchiveNode("c-arch");
+
+    await toolsModule.toolCorrect("c-arch", "corrected archived rule", "strong");
+    const archAfter = dbModule.getNode("c-arch");
+    assert.equal(archAfter.archived, 1);
+    assert.equal(archAfter.activation, 0);
+    assert.equal(archAfter.summary, "corrected archived rule");
+
+    await toolsModule.toolCorrect("c-act", "corrected active rule");
+    const actAfter = dbModule.getNode("c-act");
+    assert.equal(actAfter.archived, 0);
+    assert.equal(actAfter.activation, 3.0);
+  });
+
+  test("record_outcome only counts active neighbors actually updated in propagation", async () => {
+    await freshDb("outcome-prop-archived");
+    insertNodeWithEmbedding({ id: "src", type: "heuristic", summary: "source rule" });
+    insertNodeWithEmbedding({ id: "nbr-act", type: "value", summary: "active neighbor" });
+    insertNodeWithEmbedding({ id: "nbr-arch", type: "value", summary: "archived neighbor" });
+    dbModule.db.run("INSERT INTO edges (id, type, source_node_id, target_node_id, weight) VALUES ('e-act', 'supports', 'src', 'nbr-act', 0.9)");
+    dbModule.db.run("INSERT INTO edges (id, type, source_node_id, target_node_id, weight) VALUES ('e-arch', 'supports', 'src', 'nbr-arch', 0.9)");
+    toolsModule.toolArchiveNode("nbr-arch");
+
+    const msg1 = toolsModule.toolRecordOutcome("src", "positive outcome", 1.0);
+    assert.match(msg1, /Propagated to 1 neighbor\(s\)\./);
+    assert.ok(dbModule.getNode("nbr-act").outcome_score > 0);
+    assert.equal(dbModule.getNode("nbr-arch").outcome_score, null);
+
+    // Archive the remaining neighbor: should not report any propagation.
+    toolsModule.toolArchiveNode("nbr-act");
+    const msg2 = toolsModule.toolRecordOutcome("src", "second outcome", 0.5);
+    assert.equal(msg2.includes("Propagated"), false, `expected no propagation count, got: ${msg2}`);
+  });
+
+  test("what_connects skips mixed-dimension embeddings without throwing", async () => {
+    await freshDb("what-connects-dims");
+    insertNodeWithEmbedding({
+      id: "valid-bridge",
+      type: "heuristic",
+      summary: "alpha security and beta speed bridge",
+      vec: fakeEmbed("alpha security beta speed"),
+    });
+    // Legacy node with mismatched 2-dimension embedding alongside 4-dimension current embeddings.
+    insertNodeWithEmbedding({
+      id: "legacy-2d",
+      type: "heuristic",
+      summary: "legacy mismatched dimension node",
+      vec: [0.5, 0.5],
+    });
+
+    const out = JSON.parse(await toolsModule.toolWhatConnects("alpha security", "beta speed"));
+    assert.ok(out.bridges.some((b) => b.id === "valid-bridge"), "valid bridge should still be returned");
+    assert.equal(out.bridges.some((b) => b.id === "legacy-2d"), false);
+  });
 });

@@ -363,6 +363,7 @@ export async function toolWhatConnects(domainA: string, domainB: string): Promis
       const embRows = queryAll("SELECT vector FROM embeddings WHERE chunk_id = ?", [row[0]]);
       if (embRows.length === 0) continue;
       const vec = JSON.parse(embRows[0][0] as string) as number[];
+      if (vec.length !== vecA.length || vec.length !== vecB.length) continue;
       bestScoreA = Math.max(bestScoreA, cosine(vecA, vec));
       bestScoreB = Math.max(bestScoreB, cosine(vecB, vec));
     }
@@ -587,12 +588,12 @@ export async function toolCorrect(nodeId: string, newSummary: string, newConfide
 
   if (newConfidence) {
     db.run(
-      "UPDATE nodes SET summary = ?, activation = MIN(activation + 2.0, 10.0), last_accessed = ?, confidence = ? WHERE id = ?",
+      "UPDATE nodes SET summary = ?, activation = CASE WHEN archived = 0 THEN MIN(activation + 2.0, 10.0) ELSE 0.0 END, last_accessed = ?, confidence = ? WHERE id = ?",
       [newSummary, now(), newConfidence, nodeId]
     );
   } else {
     db.run(
-      "UPDATE nodes SET summary = ?, activation = MIN(activation + 2.0, 10.0), last_accessed = ? WHERE id = ?",
+      "UPDATE nodes SET summary = ?, activation = CASE WHEN archived = 0 THEN MIN(activation + 2.0, 10.0) ELSE 0.0 END, last_accessed = ? WHERE id = ?",
       [newSummary, now(), nodeId]
     );
   }
@@ -602,7 +603,7 @@ export async function toolCorrect(nodeId: string, newSummary: string, newConfide
 
   // Insert new chunk FIRST so FK on superseded_by can reference it
   const vec = await embedOne(newSummary);
-  if (vec) {
+  if (vec && validateDims(vec)) {
     db.run("INSERT INTO chunks (id, text, source_type, epistemic_tag, confidence) VALUES (?, ?, 'capture', 'assertion', ?)", [newChunkId, newSummary, newConfidence || "strong"]);
     db.run("INSERT INTO node_chunks (node_id, chunk_id) VALUES (?, ?)", [nodeId, newChunkId]);
     db.run("INSERT INTO embeddings (chunk_id, vector, model, dims) VALUES (?, ?, ?, ?)", [newChunkId, JSON.stringify(vec), embeddingModel, embeddingDims]);
@@ -645,7 +646,7 @@ export function toolRecordOutcome(nodeId: string, outcome: string, score: number
       "UPDATE nodes SET outcome_score = COALESCE(outcome_score, 0) * 0.7 + ? * 0.3, last_accessed = ? WHERE id = ? AND archived = 0",
       [score * w, now(), neighborId]
     );
-    propagated++;
+    if (db.getRowsModified() > 0) propagated++;
   }
 
   // Auto-update confidence after 3+ outcomes
@@ -744,17 +745,28 @@ export function toolMergeNodes(keepId: string, mergeId: string): string {
   if (!keep) return `Error: node ${keepId} not found`;
   if (!merge) return `Error: node ${mergeId} not found`;
 
-  db.run("UPDATE node_chunks SET node_id = ? WHERE node_id = ? AND chunk_id NOT IN (SELECT chunk_id FROM node_chunks WHERE node_id = ?)", [keepId, mergeId, keepId]);
-  db.run("DELETE FROM node_chunks WHERE node_id = ?", [mergeId]);
-  db.run("UPDATE edges SET source_node_id = ? WHERE source_node_id = ?", [keepId, mergeId]);
-  db.run("UPDATE edges SET target_node_id = ? WHERE target_node_id = ?", [keepId, mergeId]);
-  db.run("DELETE FROM edges WHERE source_node_id = target_node_id");
-  db.run(
-    "DELETE FROM edges WHERE rowid NOT IN (SELECT MIN(rowid) FROM edges GROUP BY type, source_node_id, target_node_id)"
-  );
-  db.run("UPDATE outcomes SET node_id = ? WHERE node_id = ?", [keepId, mergeId]);
-  db.run("UPDATE nodes SET activation = ? WHERE id = ?", [Math.max(keep.activation as number, merge.activation as number), keepId]);
-  db.run("DELETE FROM nodes WHERE id = ?", [mergeId]);
+  const nextActivation = keep.archived
+    ? 0.0
+    : Math.max(keep.activation as number, merge.activation as number);
+
+  db.run("BEGIN");
+  try {
+    db.run("UPDATE node_chunks SET node_id = ? WHERE node_id = ? AND chunk_id NOT IN (SELECT chunk_id FROM node_chunks WHERE node_id = ?)", [keepId, mergeId, keepId]);
+    db.run("DELETE FROM node_chunks WHERE node_id = ?", [mergeId]);
+    db.run("UPDATE edges SET source_node_id = ? WHERE source_node_id = ?", [keepId, mergeId]);
+    db.run("UPDATE edges SET target_node_id = ? WHERE target_node_id = ?", [keepId, mergeId]);
+    db.run("DELETE FROM edges WHERE source_node_id = target_node_id");
+    db.run(
+      "DELETE FROM edges WHERE rowid NOT IN (SELECT MIN(rowid) FROM edges GROUP BY type, source_node_id, target_node_id)"
+    );
+    db.run("UPDATE outcomes SET node_id = ? WHERE node_id = ?", [keepId, mergeId]);
+    db.run("UPDATE nodes SET activation = ? WHERE id = ?", [nextActivation, keepId]);
+    db.run("DELETE FROM nodes WHERE id = ?", [mergeId]);
+    db.run("COMMIT");
+  } catch (err) {
+    db.run("ROLLBACK");
+    throw err;
+  }
 
   invalidatePageRankCache(); // edges were rewired/deleted
   persistDb();
