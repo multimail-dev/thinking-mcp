@@ -447,6 +447,153 @@ describe("merge_nodes, record_outcome EMA, and OLLAMA_URL normalization", () => 
     assert.match(captureOut, /^Captured as heuristic/);
   });
 
+  test("preserves OLLAMA_URL path prefixes with or without trailing slashes", async () => {
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("https://host/ollama"),
+      "https://host/ollama/api/embeddings",
+    );
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("https://host/ollama/"),
+      "https://host/ollama/api/embeddings",
+    );
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("https://host/ollama///"),
+      "https://host/ollama/api/embeddings",
+    );
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("https://host/proxy/ollama"),
+      "https://host/proxy/ollama/api/embeddings",
+    );
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("https://host/proxy/ollama/"),
+      "https://host/proxy/ollama/api/embeddings",
+    );
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("http://localhost:11434/ollama"),
+      "http://localhost:11434/ollama/api/embeddings",
+    );
+    assert.equal(
+      embedModule.ollamaEmbeddingsUrl("http://[::1]:11434/ollama/"),
+      "http://[::1]:11434/ollama/api/embeddings",
+    );
+
+    // End-to-end: mock Ollama mounted behind /ollama prefix (404s on /api/embeddings).
+    const seenPaths = [];
+    const prefixedServer = http.createServer((req, res) => {
+      seenPaths.push(req.url);
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        if (req.url !== "/ollama/api/embeddings") {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        const { prompt } = JSON.parse(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ embedding: fakeEmbed(prompt) }));
+      });
+    });
+    await new Promise((resolve) => prefixedServer.listen(0, "127.0.0.1", resolve));
+    const port = prefixedServer.address().port;
+
+    try {
+      for (const [label, suffix] of [["no-slash", "/ollama"], ["with-slash", "/ollama/"]]) {
+        const prefixDb = join(tempDir, `ollama-prefix-${label}`, "mind.db");
+        const child = spawn(process.execPath, ["dist/index.js"], {
+          env: {
+            ...process.env,
+            THINKING_MCP_DB_PATH: prefixDb,
+            THINKING_MCP_EMBEDDING_PROVIDER: "ollama",
+            OLLAMA_URL: `http://127.0.0.1:${port}${suffix}`,
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+
+        let stderr = "";
+        child.stderr.on("data", (d) => (stderr += String(d)));
+
+        const pending = new Map();
+        let buf = "";
+        child.stdout.on("data", (chunk) => {
+          buf += String(chunk);
+          let nl;
+          while ((nl = buf.indexOf("\n")) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending.has(msg.id)) {
+              pending.get(msg.id)(msg);
+              pending.delete(msg.id);
+            }
+          }
+        });
+
+        const rpc = (id, method, params) =>
+          new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`RPC ${method} timed out. stderr: ${stderr}`)), 10_000);
+            pending.set(id, (msg) => {
+              clearTimeout(timer);
+              resolve(msg);
+            });
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+          });
+
+        try {
+          await rpc(1, "initialize", {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+          const captureRes = await rpc(2, "tools/call", {
+            name: "capture",
+            arguments: {
+              text: "alpha prefix architecture heuristic",
+              nodeType: "heuristic",
+              epistemic: "assertion",
+              confidence: "strong",
+            },
+          });
+          const captureText = captureRes.result?.content?.[0]?.text ?? "";
+          assert.match(captureText, /^Captured as heuristic/, `capture failed (${label}): ${captureText}`);
+          const nodeMatch = captureText.match(/Node: ([^.\s]+)\./);
+          assert.ok(nodeMatch, `expected node ID in capture output (${label}): ${captureText}`);
+
+          const correctRes = await rpc(3, "tools/call", {
+            name: "correct",
+            arguments: {
+              node_id: nodeMatch[1],
+              new_summary: "alpha prefix corrected heuristic",
+              confidence: "strong",
+            },
+          });
+          const correctText = correctRes.result?.content?.[0]?.text ?? "";
+          assert.match(correctText, /^Corrected node/, `correct failed (${label}): ${correctText}`);
+
+          const queryRes = await rpc(4, "tools/call", {
+            name: "what_do_i_think",
+            arguments: { topic: "alpha prefix corrected" },
+          });
+          const queryText = queryRes.result?.content?.[0]?.text ?? "";
+          assert.equal(queryText.includes("failed to generate embedding"), false, `query failed (${label}): ${queryText}`);
+          const queryJson = JSON.parse(queryText);
+          assert.ok(queryJson.node_count >= 1, `expected captured node in query (${label})`);
+        } finally {
+          child.stdin.end();
+          await new Promise((resolve) => child.once("exit", resolve));
+        }
+      }
+    } finally {
+      prefixedServer.close();
+    }
+
+    assert.ok(seenPaths.length >= 6, `expected at least 6 embedding requests, saw ${seenPaths.length}`);
+    assert.ok(seenPaths.every((p) => p === "/ollama/api/embeddings"), `unexpected request paths: ${seenPaths.join(", ")}`);
+  });
+
   test("merge_nodes preserves archived activation=0 invariant and rolls back atomically on SQL failure", async () => {
     await freshDb("merge-tx-archived");
     insertNodeWithEmbedding({ id: "keep-arch", type: "heuristic", summary: "archived keep", activation: 1.0 });
