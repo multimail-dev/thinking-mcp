@@ -8,7 +8,9 @@ export let embeddingModel = "";
 export let embeddingDims = 0;
 
 export function ollamaEmbeddingsUrl(baseUrl: string = OLLAMA_URL): string {
-  return new URL("/api/embeddings", baseUrl).toString();
+  const base = new URL(baseUrl);
+  base.pathname = `${base.pathname.replace(/\/+$/, "")}/`;
+  return new URL("api/embeddings", base).toString();
 }
 
 export async function embed(texts: string[]): Promise<number[][]> {
